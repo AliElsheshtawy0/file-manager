@@ -9,7 +9,6 @@ system calls such as open(), unlink(), rename(), mkdir() and stat().
 from __future__ import annotations
 
 import functools
-import mimetypes
 import os
 import shutil
 import stat
@@ -55,15 +54,13 @@ def _friendly(func):
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
-        except FileOpError:
-            raise
         except PermissionError as e:
             raise FileOpError(f"Permission denied: {e.filename or ''}".strip()) from e
         except FileNotFoundError as e:
             raise FileOpError(f"Not found: {e.filename or ''}".strip()) from e
         except FileExistsError as e:
             raise FileOpError(f"Already exists: {e.filename or ''}".strip()) from e
-        except (OSError, shutil.Error) as e:
+        except OSError as e:
             raise FileOpError(str(e)) from e
 
     return wrapper
@@ -74,8 +71,8 @@ def format_size(num_bytes: int | None) -> str:
     if num_bytes is None:
         return ""
     size = float(num_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
             return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} TB"
@@ -191,7 +188,7 @@ def list_dir(path, show_hidden: bool = False) -> list[FileInfo]:
 def folder_size(path) -> tuple[int, int]:
     """Total size in bytes and number of files inside a folder (recursive)."""
     total = count = 0
-    for root, _dirs, files in os.walk(path, onerror=lambda e: None):
+    for root, _dirs, files in os.walk(path):
         for name in files:
             fp = os.path.join(root, name)
             try:
