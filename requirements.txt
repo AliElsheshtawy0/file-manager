@@ -1,0 +1,2 @@
+# Optional: enables "move to Recycle Bin / Trash" instead of permanent delete
+send2trash>=1.8.0
