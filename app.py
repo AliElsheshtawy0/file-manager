@@ -16,6 +16,8 @@ from tkinter import messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
 import file_ops as fo
+from file_preview import read_preview
+from file_views import VIEW_MODES, IconView, file_icon, fit_text
 
 THEMES = {
     "light": dict(bg="#f3f4f8", panel="#ffffff", fg="#1f2430", muted="#6b7280",
@@ -24,6 +26,7 @@ THEMES = {
                  accent="#4f8ef7", accent_dark="#3b79e0", sel="#34405c", border="#363c4b"),
 }
 DETAIL_FIELDS = ["Name", "Type", "Size", "Modified", "Created", "Permissions"]
+COLUMN_LABELS = {"name": "Name", "type": "Type", "size": "Size", "modified": "Date modified"}
 
 
 def _key(path) -> str:
@@ -34,12 +37,22 @@ class FileManagerApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("File Manager")
-        self.geometry("1150x720")
-        self.minsize(900, 520)
+        self.scale = float(self.tk.call("tk", "scaling")) / (96 / 72)
+        width = min(self.px(1150), self.winfo_screenwidth() - self.px(32))
+        height = min(self.px(720), self.winfo_screenheight() - self.px(90))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(width, self.px(660)), min(height, self.px(430)))
 
         self.style = ttk.Style(self)
+        self.style.theme_use("clam")
         self.theme_name = "light"
-        self.base_font = tkfont.nametofont("TkDefaultFont").actual("family")
+        self.row_font = tkfont.nametofont("TkDefaultFont").copy()
+        self.row_font.configure(size=10)
+        self.heading_font = self.row_font.copy()
+        self.heading_font.configure(weight="bold")
+        self.muted_font = self.row_font.copy()
+        self.muted_font.configure(size=9)
+        self._icons = {}
 
         self.cwd = Path.home()
         self.history: list[Path] = []
@@ -53,6 +66,14 @@ class FileManagerApp(tk.Tk):
         self.sort_rev = False
 
         self.show_hidden = tk.BooleanVar(value=False)
+        self.view_mode = tk.StringVar(value="Details")
+        self.show_details = tk.BooleanVar(value=True)
+        self.show_preview = tk.BooleanVar(value=False)
+        self._preview_key = (False, None)
+        self._preview_image = None
+        self._preview_source = None
+        self._details_key = None
+        self._toolbar_idle = None
         self.address_var = tk.StringVar()
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Ready")
@@ -61,15 +82,28 @@ class FileManagerApp(tk.Tk):
         self._q: queue.Queue = queue.Queue()
         self.side_paths: dict[str, str] = {}
         self.dummy_nodes: set[str] = set()
+        self.side_depths: dict[str, int] = {}
+        self.side_min_width = self.px(165)
 
         self._build_menu()
+        self._style_trees()
         self._build_ui()
         self._bind_keys()
         self.apply_theme()
-        self.navigate(Path.home())
+        self._size_columns()
+        self.navigate(self.cwd)
         self._poll()
 
     # ------------------------------------------------------------------ UI --
+    def px(self, logical_pixels):
+        return max(1, round(logical_pixels * self.scale))
+
+    def icon(self, size, folder):
+        key = (size, folder)
+        if key not in self._icons:
+            self._icons[key] = file_icon(self, self.px(size), folder)
+        return self._icons[key]
+
     def _build_menu(self):
         self.menu = tk.Menu(self, tearoff=0)
         m = self.menu
@@ -89,131 +123,205 @@ class FileManagerApp(tk.Tk):
 
     def _build_ui(self):
         # Navigation row ---------------------------------------------------
-        top = ttk.Frame(self, padding=(10, 10, 10, 6))
+        top = ttk.Frame(self, padding=tuple(self.px(n) for n in (10, 10, 10, 6)))
         top.pack(fill="x")
         self.btn_back = ttk.Button(top, text="◀", width=3, command=self.go_back)
         self.btn_fwd = ttk.Button(top, text="▶", width=3, command=self.go_forward)
         self.btn_up = ttk.Button(top, text="▲", width=3, command=self.go_up)
-        self.btn_refresh = ttk.Button(top, text="⟳", width=3, command=self.refresh)
-        for b in (self.btn_back, self.btn_fwd, self.btn_up, self.btn_refresh):
+        refresh_button = ttk.Button(top, text="⟳", width=3, command=self.refresh)
+        for b in (self.btn_back, self.btn_fwd, self.btn_up, refresh_button):
             b.pack(side="left", padx=(0, 4))
-        self.address_entry = ttk.Entry(top, textvariable=self.address_var)
+        self.address_entry = ttk.Entry(top, width=1, textvariable=self.address_var)
         self.address_entry.pack(side="left", fill="x", expand=True, padx=8)
         self.address_entry.bind("<Return>", self._on_address_enter)
-        ttk.Label(top, text="🔍").pack(side="left")
-        self.search_entry = ttk.Entry(top, textvariable=self.search_var, width=24)
+        ttk.Label(top, text="Search").pack(side="left")
+        self.search_entry = ttk.Entry(top, textvariable=self.search_var, width=15)
         self.search_entry.pack(side="left", padx=(4, 0))
         self.search_var.trace_add("write", lambda *_: self._render())
 
         # Action row -------------------------------------------------------
-        bar = ttk.Frame(self, padding=(10, 0, 10, 8))
-        bar.pack(fill="x")
-
-        def btn(text, cmd, style="TButton"):
-            b = ttk.Button(bar, text=text, command=cmd, style=style)
-            b.pack(side="left", padx=(0, 6))
-            return b
-
-        def sep():
-            ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-
-        btn("＋ New File", self.new_file, "Accent.TButton")
-        btn("📁 New Folder", self.new_folder, "Accent.TButton")
-        sep()
-        btn("Copy", self.copy_selected)
-        btn("Cut", self.cut_selected)
-        btn("Paste", self.paste)
-        sep()
-        btn("Rename", self.rename_selected)
-        btn("Delete", self.delete_selected)
-        btn("Open", self.open_selected)
-        self.btn_theme = ttk.Button(bar, text="🌙 Dark", command=self.toggle_theme)
-        self.btn_theme.pack(side="right")
-        ttk.Checkbutton(bar, text="Show hidden", variable=self.show_hidden,
-                        command=self.refresh).pack(side="right", padx=12)
+        self._build_toolbar()
 
         # Bottom bars (packed before the expanding area) --------------------
         ttk.Label(self, textvariable=self.status_var, style="Status.TLabel",
                   anchor="w").pack(side="bottom", fill="x")
-        det = ttk.Frame(self, style="Panel.TFrame", padding=(14, 10))
-        det.pack(side="bottom", fill="x", padx=10, pady=(8, 8))
+        self.details_pane = det = ttk.Frame(self, style="Panel.TFrame", padding=(14, 8))
+        det.pack(side="bottom", fill="x", padx=10, pady=8)
         for i, key in enumerate(DETAIL_FIELDS):
             r, c = divmod(i, 3)
             ttk.Label(det, text=key.upper(), style="PanelMuted.TLabel").grid(
                 row=r * 2, column=c, sticky="w", padx=(0, 24))
-            ttk.Label(det, textvariable=self.detail_vars[key], style="Panel.TLabel").grid(
-                row=r * 2 + 1, column=c, sticky="w", padx=(0, 24), pady=(0, 6))
+            value = self.detail_vars[key]
+            label = ttk.Label(det, style="Panel.TLabel", width=1, anchor="w")
+            label.grid(row=r * 2 + 1, column=c, sticky="ew", padx=(0, 12), pady=(0, 6))
+            def show_value(*_, field=value, widget=label):
+                widget.configure(text=fit_text(field.get(), self.row_font, widget.winfo_width()))
+            label.bind("<Configure>", show_value)
+            value.trace_add("write", show_value)
             det.columnconfigure(c, weight=1, uniform="d")
 
         # Main area --------------------------------------------------------
-        paned = ttk.PanedWindow(self, orient="horizontal")
+        self.paned = paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=10)
 
-        side = ttk.Frame(paned, style="Panel.TFrame")
+        sidebar_width = min(self.px(195), self.minsize()[0] // 3)
+        side = ttk.Frame(paned, style="Panel.TFrame", width=sidebar_width)
+        side.grid_propagate(False)
         self.sidebar = ttk.Treeview(side, show="tree", selectmode="browse")
-        sb1 = ttk.Scrollbar(side, orient="vertical", command=self.sidebar.yview)
-        self.sidebar.configure(yscrollcommand=sb1.set)
-        self.sidebar.pack(side="left", fill="both", expand=True)
-        sb1.pack(side="right", fill="y")
-        paned.add(side, weight=1)
+        self.sidebar.column("#0", width=self.side_min_width, minwidth=self.side_min_width)
+        self._scrollable(side, self.sidebar, horizontal=True)
+        paned.add(side, weight=0)
         self._populate_sidebar()
         self.sidebar.bind("<<TreeviewOpen>>", self._on_side_open)
         self.sidebar.bind("<<TreeviewSelect>>", self._on_side_select)
 
-        main = ttk.Frame(paned, style="Panel.TFrame")
-        cols = ("type", "size", "modified")
-        self.files = ttk.Treeview(main, columns=cols, selectmode="extended")
-        self.files.heading("#0", text="Name", anchor="w", command=lambda: self.sort_by("name"))
-        self.files.heading("type", text="Type", anchor="w", command=lambda: self.sort_by("type"))
-        self.files.heading("size", text="Size", anchor="e", command=lambda: self.sort_by("size"))
-        self.files.heading("modified", text="Date modified", anchor="w",
-                           command=lambda: self.sort_by("modified"))
-        self.files.column("#0", width=380, stretch=True)
-        self.files.column("type", width=130, stretch=False)
-        self.files.column("size", width=100, stretch=False, anchor="e")
-        self.files.column("modified", width=160, stretch=False)
-        sb2 = ttk.Scrollbar(main, orient="vertical", command=self.files.yview)
-        self.files.configure(yscrollcommand=sb2.set)
-        self.files.pack(side="left", fill="both", expand=True)
-        sb2.pack(side="right", fill="y")
-        paned.add(main, weight=4)
+        main = ttk.Frame(paned, style="Panel.TFrame", width=self.px(700))
+        self.file_area = ttk.Frame(main, style="Panel.TFrame")
+        self.file_area.pack(side="left", fill="both", expand=True)
+        self.table_area = ttk.Frame(self.file_area, style="Panel.TFrame")
+        self.icon_area = ttk.Frame(self.file_area, style="Panel.TFrame")
+        columns = tuple(column for column in COLUMN_LABELS if column != "name")
+        self.files = self.table = ttk.Treeview(self.table_area, columns=columns, selectmode="extended")
+        for column in COLUMN_LABELS:
+            target = "#0" if column == "name" else column
+            self.table.heading(target, anchor="e" if column == "size" else "w",
+                               command=lambda col=column: self.sort_by(col))
+        self._scrollable(self.table_area, self.table, horizontal=True)
+        self.icon_view = IconView(self.icon_area, self)
+        self._scrollable(self.icon_area, self.icon_view)
+        self.table_area.pack(fill="both", expand=True)
+        self._build_preview_pane(main)
+        main.pack_propagate(False)
+        main.bind("<Configure>", self._size_preview_pane)
+        paned.add(main, weight=1)
         self._update_headings()
 
-        self.files.bind("<<TreeviewSelect>>", self._on_select)
-        self.files.bind("<Double-1>", self._on_double_click)
-        self.files.bind("<Button-1>", self._on_click)
-        self.files.bind("<Button-3>", self._show_menu)
-        if sys.platform == "darwin":
-            self.files.bind("<Button-2>", self._show_menu)
-            self.files.bind("<Control-Button-1>", self._show_menu)
+        for view in (self.table, self.icon_view):
+            view.bind("<<TreeviewSelect>>", self._on_select)
+            view.bind("<Double-1>", self._on_double_click)
+            view.bind("<Button-1>", self._on_click)
+            view.bind("<Button-3>", self._show_menu)
+            if sys.platform == "darwin":
+                view.bind("<Button-2>", self._show_menu)
+                view.bind("<Control-Button-1>", self._show_menu)
+
+    def _build_toolbar(self):
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=self.px(10), pady=(0, self.px(8)))
+        groups = (
+            (("New File", self.new_file), ("New Folder", self.new_folder)),
+            (("Copy", self.copy_selected), ("Cut", self.cut_selected), ("Paste", self.paste)),
+            (("Rename", self.rename_selected), ("Delete", self.delete_selected), ("Open", self.open_selected)),
+        )
+        frames = []
+        for index, actions in enumerate(groups):
+            group = ttk.Frame(bar)
+            frames.append(group)
+            for title, command in actions:
+                ttk.Button(group, text=title, command=command,
+                           style="Accent.TButton" if index == 0 else "TButton").pack(
+                               side="left", padx=(0, self.px(4)))
+        view_controls = ttk.Frame(bar)
+        frames.append(view_controls)
+        self._build_view_menu(view_controls)
+        self.btn_theme = ttk.Button(view_controls, text="Dark", command=self.toggle_theme)
+        self.btn_theme.pack(side="left", padx=(self.px(6), 0))
+
+        def arrange_toolbar(_event=None):
+            width = bar.winfo_width()
+            height = max(group.winfo_reqheight() for group in frames)
+            gap = self.px(6)
+            x = y = 0
+            for group in frames:
+                group_width = group.winfo_reqwidth()
+                if x and x + group_width > width:
+                    x = 0
+                    y += height + gap
+                left = max(x, width - group_width) if group is view_controls else x
+                group.place(x=left, y=y, height=height)
+                x += group_width + gap
+            bar.configure(height=y + height)
+
+        bar.bind("<Configure>", arrange_toolbar)
+        self._arrange_toolbar = arrange_toolbar
+
+    def _scrollable(self, frame, widget, horizontal=False):
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        widget.grid(row=0, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
+        vertical.grid(row=0, column=1, sticky="ns")
+
+        def scrolled(first, last):
+            vertical.set(first, last)
+            if isinstance(widget, IconView):
+                widget.schedule_draw()
+
+        widget.configure(yscrollcommand=scrolled)
+        if horizontal:
+            bar = ttk.Scrollbar(frame, orient="horizontal", command=widget.xview)
+            bar.grid(row=1, column=0, sticky="ew")
+            widget.configure(xscrollcommand=bar.set)
+
+    def _build_view_menu(self, parent):
+        button = ttk.Menubutton(parent, text="View", style="View.TMenubutton")
+        button.pack(side="left")
+        self.view_menu = menu = tk.Menu(button, tearoff=0)
+        button.configure(menu=menu)
+        for mode in VIEW_MODES:
+            menu.add_radiobutton(label=mode, variable=self.view_mode, value=mode,
+                                 command=self._change_view)
+        menu.add_separator()
+        self.sort_menu = tk.Menu(menu, tearoff=0)
+        menu.add_cascade(label="Sort by", menu=self.sort_menu)
+        for column, label in COLUMN_LABELS.items():
+            self.sort_menu.add_command(label=label, command=lambda col=column: self.sort_by(col))
+        menu.add_separator()
+        menu.add_checkbutton(label="Details pane", variable=self.show_details,
+                             command=self._toggle_details)
+        menu.add_checkbutton(label="Preview pane", variable=self.show_preview,
+                             command=self._toggle_preview)
+        menu.add_checkbutton(label="Show hidden files", variable=self.show_hidden,
+                             command=self._toggle_hidden)
 
     def _bind_keys(self):
-        mods = ["Control"] + (["Command"] if sys.platform == "darwin" else [])
+        mods = ("Control", "Command") if sys.platform == "darwin" else ("Control",)
+        for view in (self.table, self.icon_view):
+            self._bind_file_keys(view, mods)
         for mod in mods:
-            for ch, fn in (("c", self.copy_selected), ("x", self.cut_selected), ("v", self.paste)):
-                for k in (ch, ch.upper()):
-                    self.files.bind(f"<{mod}-{k}>", lambda e, f=fn: (f(), "break")[1])
-            self.files.bind(f"<{mod}-a>", self._select_all)
-            self.files.bind(f"<{mod}-A>", self._select_all)
             self.bind(f"<{mod}-l>", lambda e: (self.address_entry.focus_set(), "break")[1])
             self.bind(f"<{mod}-f>", lambda e: (self.search_entry.focus_set(), "break")[1])
             self.bind(f"<{mod}-n>", lambda e: (self.new_file(), "break")[1])
             self.bind(f"<{mod}-Shift-N>", lambda e: (self.new_folder(), "break")[1])
-        self.files.bind("<Delete>", lambda e: self.delete_selected())
-        self.files.bind("<F2>", lambda e: self.rename_selected())
-        self.files.bind("<Return>", lambda e: self.open_selected())
-        self.files.bind("<BackSpace>", lambda e: self.go_up())
         self.bind("<F5>", lambda e: self.refresh())
         self.bind("<Alt-Left>", lambda e: self.go_back())
         self.bind("<Alt-Right>", lambda e: self.go_forward())
         self.bind("<Alt-Up>", lambda e: self.go_up())
 
+    def _bind_file_keys(self, view, mods):
+        for mod in mods:
+            for ch, fn in (("c", self.copy_selected), ("x", self.cut_selected), ("v", self.paste)):
+                for k in (ch, ch.upper()):
+                    view.bind(f"<{mod}-{k}>", lambda e, f=fn: (f(), "break")[1])
+            view.bind(f"<{mod}-a>", self._select_all)
+            view.bind(f"<{mod}-A>", self._select_all)
+        view.bind("<Delete>", lambda e: self.delete_selected())
+        view.bind("<F2>", lambda e: self.rename_selected())
+        view.bind("<Return>", lambda e: self.open_selected())
+        view.bind("<BackSpace>", lambda e: self.go_up())
+        for direction, command in (("Left", self.go_back), ("Right", self.go_forward),
+                                   ("Up", self.go_up)):
+            view.bind(f"<Alt-{direction}>", lambda e, f=command: (f(), "break")[1])
+
     # --------------------------------------------------------------- theme --
+    @property
+    def colors(self):
+        return THEMES[self.theme_name]
+
     def apply_theme(self):
-        c = THEMES[self.theme_name]
+        c = self.colors
         s = self.style
-        s.theme_use("clam")
-        f, fb = (self.base_font, 10), (self.base_font, 10, "bold")
+        f, fb = self.row_font, self.heading_font
         self.configure(bg=c["bg"])
         s.configure(".", background=c["bg"], foreground=c["fg"], fieldbackground=c["panel"],
                     bordercolor=c["border"], font=f)
@@ -222,32 +330,64 @@ class FileManagerApp(tk.Tk):
         s.configure("TLabel", background=c["bg"], foreground=c["fg"])
         s.configure("Panel.TLabel", background=c["panel"], foreground=c["fg"])
         s.configure("PanelMuted.TLabel", background=c["panel"], foreground=c["muted"],
-                    font=(self.base_font, 8, "bold"))
+                    font=self.muted_font)
         s.configure("Status.TLabel", background=c["panel"], foreground=c["muted"], padding=(12, 5))
-        s.configure("TButton", padding=(10, 5), background=c["panel"], foreground=c["fg"],
+        s.configure("TButton", padding=(self.px(8), self.px(5)), background=c["panel"], foreground=c["fg"],
                     bordercolor=c["border"], focuscolor=c["panel"], relief="flat")
         s.map("TButton", background=[("active", c["sel"]), ("disabled", c["bg"])],
               foreground=[("disabled", c["muted"])])
         s.configure("Accent.TButton", background=c["accent"], foreground="#ffffff",
                     bordercolor=c["accent"], font=fb)
         s.map("Accent.TButton", background=[("active", c["accent_dark"])])
-        s.configure("Treeview", background=c["panel"], fieldbackground=c["panel"],
-                    foreground=c["fg"], rowheight=28, borderwidth=0)
-        s.map("Treeview", background=[("selected", c["sel"])], foreground=[("selected", c["fg"])])
-        s.configure("Treeview.Heading", background=c["bg"], foreground=c["fg"], relief="flat",
-                    font=fb, padding=6)
-        s.map("Treeview.Heading", background=[("active", c["sel"])])
+        self._style_trees()
         s.configure("TEntry", fieldbackground=c["panel"], foreground=c["fg"], padding=5,
                     insertcolor=c["fg"], bordercolor=c["border"])
-        s.configure("TCheckbutton", background=c["bg"], foreground=c["fg"])
-        s.map("TCheckbutton", background=[("active", c["bg"])])
-        s.configure("TSeparator", background=c["border"])
+        s.configure("View.TMenubutton", background=c["panel"], foreground=c["fg"],
+                    arrowcolor=c["fg"], bordercolor=c["border"], padding=(self.px(8), self.px(5)))
+        s.map("View.TMenubutton", background=[("active", c["sel"])])
         s.configure("TPanedwindow", background=c["bg"])
-        s.configure("Vertical.TScrollbar", background=c["bg"], troughcolor=c["panel"],
-                    bordercolor=c["panel"], arrowcolor=c["muted"])
-        self.menu.configure(bg=c["panel"], fg=c["fg"], activebackground=c["sel"],
-                            activeforeground=c["fg"], bd=0)
-        self.btn_theme.configure(text="☀ Light" if self.theme_name == "dark" else "🌙 Dark")
+        for orient in ("Vertical", "Horizontal"):
+            s.configure(f"{orient}.TScrollbar", background=c["bg"], troughcolor=c["panel"],
+                        bordercolor=c["panel"], arrowcolor=c["muted"])
+        for menu in (self.menu, self.view_menu, self.sort_menu):
+            menu.configure(bg=c["panel"], fg=c["fg"], activebackground=c["sel"],
+                           activeforeground=c["fg"], selectcolor=c["fg"], font=f, bd=0)
+        self.icon_view.configure(bg=c["panel"])
+        self.icon_view.schedule_draw()
+        self.preview_text.configure(bg=c["panel"], fg=c["fg"], selectbackground=c["sel"],
+                                    selectforeground=c["fg"], font=f)
+        self.btn_theme.configure(text="Light" if self.theme_name == "dark" else "Dark")
+        if self._toolbar_idle is None:
+            self._toolbar_idle = self.after_idle(self._layout_toolbar)
+
+    def _style_trees(self):
+        c = self.colors
+        style = self.style
+        row_height = max(self.row_font.metrics("linespace"), self.icon(16, True).height())
+        style.configure("Treeview", background=c["panel"], fieldbackground=c["panel"],
+                        foreground=c["fg"], font=self.row_font, borderwidth=0,
+                        rowheight=row_height + 2 * self.px(5), indent=self.px(18))
+        style.map("Treeview", background=[("selected", c["sel"])],
+                  foreground=[("selected", c["fg"])])
+        style.configure("Treeview.Heading", background=c["bg"], foreground=c["fg"], relief="flat",
+                        font=self.heading_font, padding=(self.px(8), self.px(5)))
+        style.map("Treeview.Heading", background=[("active", c["sel"])])
+
+    def _layout_toolbar(self):
+        self._toolbar_idle = None
+        self._arrange_toolbar()
+
+    def _size_columns(self):
+        widths = {"name": 350, "type": 126, "size": 95, "modified": 174}
+        for name, label in COLUMN_LABELS.items():
+            target = "#0" if name == "name" else name
+            heading = self.heading_font.measure(f"{label} ▼") + self.px(22)
+            sample = {"type": "Folder", "size": "1023.9 MB",
+                      "modified": "2026-12-07  23:59"}.get(name, "")
+            minimum = max(heading, self.row_font.measure(sample) + self.px(14),
+                          self.px(140) if name == "name" else 0)
+            self.table.column(target, minwidth=minimum, width=max(minimum, self.px(widths[name])),
+                              stretch=name == "name", anchor="e" if name == "size" else "w")
 
     def toggle_theme(self):
         self.theme_name = "dark" if self.theme_name == "light" else "light"
@@ -265,6 +405,7 @@ class FileManagerApp(tk.Tk):
             self._error(e)
             self.address_var.set(str(self.cwd))
             return False
+        new_folder = _key(self.cwd) != _key(p)
         self.cwd = p
         if push:
             del self.history[self.hist_idx + 1:]
@@ -272,8 +413,10 @@ class FileManagerApp(tk.Tk):
             self.hist_idx = len(self.history) - 1
         self.items = items
         self.address_var.set(str(p))
-        self.search_var.set("")
-        self._render()
+        if self.search_var.get():
+            self.search_var.set("")  # The trace renders with the new folder's items.
+        else:
+            self._render(select=() if new_folder else None)
         self._update_nav_buttons()
         return True
 
@@ -311,49 +454,72 @@ class FileManagerApp(tk.Tk):
     # ------------------------------------------------------------- sidebar --
     def _places(self):
         home = Path.home()
-        places = [("🏠 Home", home)]
+        places = [("Home", home)]
         for n in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"):
             if (home / n).is_dir():
-                places.append((f"📁 {n}", home / n))
+                places.append((n, home / n))
         if os.name == "nt":
             import string
             for d in string.ascii_uppercase:
                 if os.path.exists(f"{d}:\\"):
-                    places.append((f"💽 {d}:", Path(f"{d}:\\")))
+                    places.append((f"{d}:", Path(f"{d}:\\")))
         else:
-            places.append(("💽 Root (/)", Path("/")))
+            places.append(("Root (/)", Path("/")))
         return places
 
     def _add_side_node(self, parent, text, path):
-        node = self.sidebar.insert(parent, "end", text=text)
+        node = self.sidebar.insert(parent, "end", text=text, image=self.icon(16, True))
         self.side_paths[node] = str(path)
+        depth = self.side_depths.get(parent, -1) + 1
+        self.side_depths[node] = depth
+        width = self.row_font.measure(text) + self.px(18 * depth + 52)
+        if width > self.side_min_width:
+            self.side_min_width = width
+            self.sidebar.column("#0", minwidth=width, width=max(width, self.sidebar.column("#0", "width")))
         dummy = self.sidebar.insert(node, "end", text="…")
         self.dummy_nodes.add(dummy)
-        return node
 
     def _populate_sidebar(self):
         for label, path in self._places():
             self._add_side_node("", label, path)
 
     def _on_side_open(self, _e=None):
-        node = self.sidebar.focus()
+        self._load_side_children(self.sidebar.focus())
+
+    def _load_side_children(self, node):
         kids = self.sidebar.get_children(node)
         if len(kids) == 1 and kids[0] in self.dummy_nodes:
             self.sidebar.delete(kids[0])
             self.dummy_nodes.discard(kids[0])
             try:
-                with os.scandir(self.side_paths[node]) as it:
-                    dirs = []
-                    for e in it:
-                        try:
-                            if e.is_dir() and not e.name.startswith("."):
-                                dirs.append(e)
-                        except OSError:
-                            pass
-            except OSError:
+                dirs = [i for i in fo.list_dir(self.side_paths[node], self.show_hidden.get())
+                        if i.is_dir]
+            except fo.FileOpError:
                 return
             for e in sorted(dirs, key=lambda x: x.name.lower()):
-                self._add_side_node(node, f"📁 {e.name}", e.path)
+                self._add_side_node(node, e.name, e.path)
+
+    def _toggle_hidden(self):
+        expanded = {_key(path) for node, path in self.side_paths.items()
+                    if self.sidebar.item(node, "open")}
+        self.sidebar.delete(*self.sidebar.get_children())
+        self.side_paths.clear()
+        self.side_depths.clear()
+        self.dummy_nodes.clear()
+        self.side_min_width = self.px(165)
+        self.sidebar.column("#0", width=self.side_min_width, minwidth=self.side_min_width)
+        self._populate_sidebar()
+        pending = list(self.sidebar.get_children())
+        while pending:
+            node = pending.pop()
+            path = _key(self.side_paths[node])
+            if path in expanded:
+                self._load_side_children(node)
+                self.sidebar.item(node, open=True)
+                pending.extend(self.sidebar.get_children(node))
+            if path == _key(self.cwd):
+                self.sidebar.selection_set(node)
+        self.refresh()
 
     def _on_side_select(self, _e=None):
         sel = self.sidebar.selection()
@@ -363,6 +529,24 @@ class FileManagerApp(tk.Tk):
                 self.navigate(path)
 
     # ------------------------------------------------------------ file list --
+    def _change_view(self):
+        selection = [info.path for info in self.selected_infos()]
+        current = self.iid_map.get(self.files.focus())
+        mode = self.view_mode.get()
+        if mode in ("Details", "List"):
+            self.icon_area.pack_forget()
+            self.table.configure(show="tree headings" if mode == "Details" else "tree",
+                                 displaycolumns="#all" if mode == "Details" else ())
+            self.table_area.pack(fill="both", expand=True)
+            self.files = self.table
+        else:
+            self.table_area.pack_forget()
+            self.icon_view.mode = mode
+            self.icon_area.pack(fill="both", expand=True)
+            self.files = self.icon_view
+        self._render(selection, current.path if current else None)
+        self.files.focus_set()
+
     def sort_by(self, col):
         if self.sort_col == col:
             self.sort_rev = not self.sort_rev
@@ -372,13 +556,18 @@ class FileManagerApp(tk.Tk):
         self._render()
 
     def _update_headings(self):
-        names = {"name": "Name", "type": "Type", "size": "Size", "modified": "Date modified"}
         arrow = " ▼" if self.sort_rev else " ▲"
-        for col, label in names.items():
+        for index, (col, label) in enumerate(COLUMN_LABELS.items()):
             target = "#0" if col == "name" else col
-            self.files.heading(target, text=label + (arrow if col == self.sort_col else ""))
+            title = label + (arrow if col == self.sort_col else "")
+            self.table.heading(target, text=title)
+            self.sort_menu.entryconfigure(index, label=title)
 
-    def _render(self, select=None):
+    def _render(self, select=None, focus_path=None):
+        if select is None:
+            select = [info.path for info in self.selected_infos()]
+            focused = self.iid_map.get(self.files.focus())
+            focus_path = focused.path if focused else None
         q = self.search_var.get().strip().lower()
         items = [i for i in self.items if q in i.name.lower()] if q else list(self.items)
         name_key = lambda i: i.name.lower()  # noqa: E731
@@ -393,25 +582,29 @@ class FileManagerApp(tk.Tk):
         files = sorted((i for i in items if not i.is_dir), key=keys[self.sort_col],
                        reverse=self.sort_rev)
 
-        self.files.delete(*self.files.get_children())
-        self.iid_map.clear()
-        self.key_to_iid.clear()
-        for n, info in enumerate(dirs + files):
-            iid = f"i{n}"
-            icon = "📁" if info.is_dir else "📄"
-            self.files.insert("", "end", iid=iid, text=f" {icon}  {info.name}", values=(
-                info.kind,
-                "" if info.is_dir else fo.format_size(info.size),
-                info.modified.strftime("%Y-%m-%d  %H:%M"),
-            ))
-            self.iid_map[iid] = info
-            self.key_to_iid[_key(info.path)] = iid
+        self.iid_map = {f"i{n}": info for n, info in enumerate(dirs + files)}
+        self.key_to_iid = {_key(info.path): iid for iid, info in self.iid_map.items()}
+        if self.files is self.table:
+            self.table.delete(*self.table.get_children())
+            for iid, info in self.iid_map.items():
+                self.table.insert("", "end", iid=iid, text=info.name,
+                                  image=self.icon(16, info.is_dir), values=(
+                                      info.kind, "" if info.is_dir else fo.format_size(info.size),
+                                      info.modified.strftime("%Y-%m-%d  %H:%M")))
+        else:
+            self.icon_view.set_entries(self.iid_map.items())
 
-        if select:
-            iids = [self.key_to_iid[_key(p)] for p in select if _key(p) in self.key_to_iid]
-            if iids:
-                self.files.selection_set(iids)
-                self.files.see(iids[0])
+        iids = [self.key_to_iid[_key(p)] for p in select if _key(p) in self.key_to_iid]
+        if iids:
+            self.files.selection_set(iids)
+        focus = self.key_to_iid.get(_key(focus_path)) if focus_path is not None else None
+        if focus or iids:
+            focus = focus or iids[0]
+            self.files.focus(focus)
+            if self.files is self.icon_view:
+                self.icon_view.reveal(focus)
+            else:
+                self.table.see(focus)
         self._on_select()
 
     def selected_infos(self) -> list[fo.FileInfo]:
@@ -421,16 +614,36 @@ class FileManagerApp(tk.Tk):
         self.files.selection_set(self.files.get_children())
         return "break"
 
+    def _file_at(self, event):
+        if self.files is self.icon_view:
+            return self.icon_view.hit(event.x, event.y)
+        return self.table.identify_row(event.y)
+
     def _on_click(self, event):
-        if not self.files.identify_row(event.y) and self.files.identify_region(event.x, event.y) != "heading":
-            self.files.selection_remove(*self.files.selection())
+        row = self._file_at(event)
+        if self.files is self.icon_view:
+            self.icon_view.click(row, event.state)
+        elif not row and self.table.identify_region(event.x, event.y) not in ("heading", "separator"):
+            self.table.selection_remove(*self.table.selection())
 
     def _on_double_click(self, event):
-        if self.files.identify_row(event.y):
+        row = self._file_at(event)
+        if row:
+            if row not in self.files.selection():
+                self.files.selection_set(row)
             self.open_selected()
+            return "break"
 
     def _on_select(self, _e=None):
         sel = self.selected_infos()
+        self._update_status()
+        self._update_preview(sel)
+        if not self.show_details.get():
+            return
+        signature = (self.cwd, len(self.items), sel)
+        if signature == self._details_key:
+            return
+        self._details_key = signature
         v = self.detail_vars
         if len(sel) == 1:
             i = sel[0]
@@ -458,7 +671,94 @@ class FileManagerApp(tk.Tk):
             v["Size"].set(f"{len(self.items)} items")
             for k in ("Modified", "Created", "Permissions"):
                 v[k].set("—")
-        self._update_status()
+
+    def _toggle_details(self):
+        self._details_key = None
+        if self.show_details.get():
+            self.details_pane.pack(side="bottom", fill="x", padx=10, pady=8,
+                                   before=self.paned)
+            self._on_select()
+        else:
+            self.details_pane.pack_forget()
+
+    # ---------------------------------------------------------- preview pane --
+    def _build_preview_pane(self, parent):
+        self.preview_pane = ttk.Frame(parent, width=self.px(248), style="Panel.TFrame", padding=8)
+        self.preview_pane.pack_propagate(False)
+        ttk.Label(self.preview_pane, text="Preview", style="Panel.TLabel",
+                  font=self.heading_font).pack(anchor="w", pady=(0, 6))
+        box = ttk.Frame(self.preview_pane, style="Panel.TFrame")
+        box.pack(fill="both", expand=True)
+        self.preview_text = tk.Text(box, width=1, wrap="word", state="disabled",
+                                    highlightthickness=0, borderwidth=0, padx=4, pady=4)
+        self._scrollable(box, self.preview_text)
+        self.preview_text.bind("<Configure>", self._fit_preview_image)
+        self._preview_request = None
+        self._preview_timer = None
+
+    def _toggle_preview(self):
+        if self.show_preview.get():
+            self.preview_pane.pack(side="right", fill="y", before=self.file_area)
+        else:
+            self.preview_pane.pack_forget()
+        self._update_preview(self.selected_infos())
+
+    def _size_preview_pane(self, event):
+        self.preview_pane.configure(width=min(self.px(248), max(1, event.width // 3)))
+
+    def _update_preview(self, selected):
+        enabled = self.show_preview.get()
+        item = selected[0] if len(selected) == 1 and not selected[0].is_dir else None
+        file_key = (item.path, item.size, item.modified) if item and enabled else None
+        key = (enabled, file_key)
+        if key == self._preview_key:
+            return
+        self._preview_key = key
+        self._preview_request = request = object()
+        if self._preview_timer is not None:
+            self.after_cancel(self._preview_timer)
+            self._preview_timer = None
+        if file_key is None:
+            self._display_preview("message", "Select one file to preview." if enabled else "")
+            return
+        self._display_preview("message", "Loading preview…")
+
+        def load():
+            self._preview_timer = None
+            self._bg(lambda: read_preview(item.path), display)
+
+        def display(result):
+            if self._preview_request is request:
+                self._display_preview(*(result or ("message", "Preview unavailable.")))
+
+        self._preview_timer = self.after(100, load)
+
+    def _display_preview(self, kind, data):
+        text = self.preview_text
+        text.configure(state="normal")
+        text.delete("1.0", "end")
+        self._preview_image = self._preview_source = None
+        if kind in ("png", "gif"):
+            try:
+                self._preview_source = tk.PhotoImage(master=self, data=data, format=kind)
+                text.image_create("1.0", name="preview", image=self._preview_source)
+                self._fit_preview_image()
+            except tk.TclError:
+                text.insert("1.0", "This image could not be previewed.")
+        else:
+            text.insert("1.0", data)
+        text.configure(state="disabled")
+
+    def _fit_preview_image(self, _event=None):
+        source = self._preview_source
+        if source is None:
+            return
+        text = self.preview_text
+        width = max(self.px(32), text.winfo_width() - self.px(12))
+        height = max(self.px(32), text.winfo_height() - self.px(12))
+        ratio = max(1, (source.width() + width - 1) // width, (source.height() + height - 1) // height)
+        self._preview_image = source.subsample(ratio) if ratio > 1 else source
+        text.image_configure("preview", image=self._preview_image)
 
     def _set_folder_size(self, path, result):
         sel = self.selected_infos()
@@ -484,11 +784,14 @@ class FileManagerApp(tk.Tk):
 
     # ------------------------------------------------------ context menu ----
     def _show_menu(self, event):
-        row = self.files.identify_row(event.y)
+        row = self._file_at(event)
+        self.files.focus_set()
         if row and row not in self.files.selection():
             self.files.selection_set(row)
         elif not row:
             self.files.selection_remove(*self.files.selection())
+        if row:
+            self.files.focus(row)
         n = len(self.files.selection())
         st = lambda ok: "normal" if ok else "disabled"  # noqa: E731
         for label, ok in (("Open", n == 1), ("Cut", n > 0), ("Copy", n > 0),
@@ -499,6 +802,7 @@ class FileManagerApp(tk.Tk):
             self.menu.tk_popup(event.x_root, event.y_root)
         finally:
             self.menu.grab_release()
+        return "break"
 
     # ----------------------------------------------------------- operations --
     def new_file(self):
@@ -679,16 +983,23 @@ class FileManagerApp(tk.Tk):
                 cb(res)
         except queue.Empty:
             pass
-        self.after(100, self._poll)
+        self._poll_timer = self.after(100, self._poll)
+
+    def destroy(self):
+        for timer in (self._poll_timer, self._toolbar_idle, self._preview_timer):
+            if timer is not None:
+                self.after_cancel(timer)
+        super().destroy()
 
 
 def main():
     if sys.platform.startswith("win"):
-        try:  # crisp text on high-DPI Windows screens
-            import ctypes
+        # Initialize Windows DPI awareness before Tk measures fonts and widgets.
+        import ctypes
+        try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:  # noqa: BLE001
-            pass
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()
     FileManagerApp().mainloop()
 
 
